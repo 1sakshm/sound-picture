@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Send a picture by sound</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f3f5f8; --panel: #ffffff; --ink: #14202e; --soft: #566475; --line: #d3dae3;
+    --accent: #1d4ed8; --on-accent: #ffffff; --warn: #9a3412;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0e151e; --panel: #172130; --ink: #e8eef6; --soft: #9dacbe; --line: #2d3a4b;
+            --accent: #8ab4ff; --on-accent: #0b1a33; --warn: #fdba74; }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 34rem; margin: 0 auto; padding: 24px 16px calc(32px + env(safe-area-inset-bottom)); }
+  h1 { font-size: 1.5rem; line-height: 1.2; margin: 0 0 16px; text-wrap: balance; }
+  p { margin: 0; }
+  button, .pick { font: inherit; font-weight: 600; min-height: 48px; border-radius: 10px; cursor: pointer; }
+  button { border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 0 18px; }
+  button.main { width: 100%; background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  :focus-visible, .pick:focus-within { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; }
+  .tabs [aria-selected=true] { border: 2px solid var(--accent); color: var(--accent); }
+  section { display: grid; gap: 16px; }
+  .pick { display: grid; place-items: center; min-height: 180px; padding: 16px; text-align: center;
+          border: 2px dashed var(--line); background: var(--panel); }
+  .pick.over { border-color: var(--accent); }
+  .pick input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .pick img { max-width: 100%; max-height: 50vh; border-radius: 6px; }
+  .pick small { display: block; font-weight: 400; color: var(--soft); margin-top: 8px; }
+  .soft { color: var(--soft); font-size: .9375rem; }
+  .warn { color: var(--warn); }
+  .num { font-variant-numeric: tabular-nums; }
+  fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 8px; }
+  legend { font-weight: 600; padding: 0; margin-bottom: 8px; }
+  .option { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; cursor: pointer; }
+  .option input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--accent); flex: none; }
+  .bars { display: flex; gap: 3px; height: 56px; align-items: center; }
+  .bars i { flex: 1; min-width: 2px; border-radius: 3px; background: var(--line); }
+  .bars i.on { background: var(--accent); }
+  .level { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+  .level div { height: 100%; width: 100%; background: var(--accent); transform: scaleX(0); transform-origin: left; }
+  figure { margin: 0; display: grid; gap: 12px; }
+  figure img { width: 100%; border-radius: 10px; background: var(--panel); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Send a picture by sound</h1>
+  <div class="tabs" role="tablist">
+    <button role="tab" id="tabSend" aria-controls="send" aria-selected="true">Send</button>
+    <button role="tab" id="tabReceive" aria-controls="receive" aria-selected="false">Receive</button>
+  </div>
+
+  <section id="send" role="tabpanel" aria-labelledby="tabSend">
+    <label class="pick" id="pick">
+      <input type="file" id="file" accept="image/*">
+      <span id="pickText">Choose a picture<small>You can also drop or paste one here</small></span>
+      <img id="preview" alt="The picture as the other device will receive it" hidden>
+    </label>
+    <p id="fit" class="soft num" aria-live="polite" hidden></p>
+    <fieldset>
+      <legend>Speed</legend>
+      <label class="option"><input type="radio" name="mode" value="0" checked><span>Fast: sharper picture, for a quiet room</span></label>
+      <label class="option"><input type="radio" name="mode" value="1"><span>Reliable: smaller picture, copes with more noise</span></label>
+    </fieldset>
+    <button class="main" id="play" disabled>Play the sound</button>
+    <div class="bars" id="sendBars" aria-hidden="true" hidden></div>
+    <p id="sendStatus" class="soft num" aria-live="polite">Start Receive on the other device first. Turn this one up to about 70% and hold them close together.</p>
+  </section>
+
+  <section id="receive" role="tabpanel" aria-labelledby="tabReceive" hidden>
+    <button class="main" id="listen">Start listening</button>
+    <div class="level" id="levelBox" aria-hidden="true" hidden><div id="level"></div></div>
+    <div class="bars" id="recvBars" aria-hidden="true" hidden></div>
+    <p id="recvStatus" class="soft" aria-live="polite">Start listening here, then press Play on the other device.</p>
+    <figure id="result" hidden>
+      <img id="picture" alt="Received picture">
+      <button id="save">Save picture</button>
+    </figure>
+  </section>
+</main>
+
+<script src="modem.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = (el, text, warn = false) => { el.textContent = text; el.classList.toggle('warn', warn); };
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+const setAudioSession = type => { try { if (navigator.audioSession) navigator.audioSession.type = type; } catch {} };
+
+let wakeLock = null;
+async function keepAwake(on) {
+  try {
+    if (on) wakeLock = await navigator.wakeLock.request('screen');
+    else { await wakeLock?.release(); wakeLock = null; }
+  } catch {}
+}
+
+function drawBars(box, count, isOn) {
+  if (box.children.length !== count) {
+    box.replaceChildren(...Array.from({ length: count }, (_, i) => {
+      const bar = document.createElement('i');
+      bar.style.height = 35 + 65 * Math.abs(Math.sin(i * 1.7 + 0.6)) + '%';
+      return bar;
+    }));
+  }
+  [...box.children].forEach((bar, i) => bar.classList.toggle('on', isOn(i)));
+  box.hidden = false;
+}
+
+// ---------- tabs ----------
+function showTab(name) {
+  for (const [tab, panel] of [['tabSend', 'send'], ['tabReceive', 'receive']]) {
+    $(tab).setAttribute('aria-selected', panel === name);
+    $(panel).hidden = panel !== name;
+  }
+  if (name === 'send') stopListening(); else stopPlaying();
+}
+$('tabSend').onclick = () => showTab('send');
+$('tabReceive').onclick = () => showTab('receive');
+
+// ---------- shrink the picture to fit ----------
+const toBlob = (canvas, type, q) => new Promise(done => canvas.toBlob(done, type, q));
+
+async function shrink(source, budget) {
+  const w0 = source.naturalWidth, h0 = source.naturalHeight, longest = Math.max(w0, h0);
+  const sides = [...new Set([640, 560, 480, 400, 320, 256, 192, 128, 96, 64, 32].map(s => Math.min(s, longest)))];
+  for (const side of sides) {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(w0 * side / longest));
+    canvas.height = Math.max(1, Math.round(h0 * side / longest));
+    const g = canvas.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, canvas.width, canvas.height);
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(source, 0, 0, canvas.width, canvas.height);
+    let type = 'image/webp';
+    if ((await toBlob(canvas, type, 0.5))?.type !== type) type = 'image/jpeg';   // Safari cannot write WebP
+    // Take the largest size that still fits at a decent quality.
+    let lo = side === sides[sides.length - 1] ? 0.05 : 0.45, hi = 0.92;
+    let best = await toBlob(canvas, type, lo);
+    if (!best || best.size > budget) continue;
+    for (let i = 0; i < 6; i++) {
+      const mid = (lo + hi) / 2, blob = await toBlob(canvas, type, mid);
+      if (blob.size <= budget) { best = blob; lo = mid; } else hi = mid;
+    }
+    return { blob: best, width: canvas.width, height: canvas.height };
+  }
+  throw new Error('This picture could not be made small enough.');
+}
+
+// ---------- send ----------
+let source = null, payload = null, playing = null, job = 0;
+const modeId = () => +document.querySelector('input[name=mode]:checked').value;
+
+async function loadPicture(file) {
+  if (!file) return;
+  stopPlaying();
+  const img = new Image(), url = URL.createObjectURL(file);
+  img.src = url;
+  try { await img.decode(); }
+  catch {
+    URL.revokeObjectURL(url);
+    return say($('sendStatus'), 'This browser can’t open that file. Try a JPG or PNG.', true);
+  }
+  if (source) URL.revokeObjectURL(source.src);
+  source = img;
+  await prepare();
+}
+
+async function prepare() {
+  if (!source) return;
+  const mine = ++job;
+  payload = null; $('play').disabled = true;
+  try {
+    const mode = modeId(), small = await shrink(source, Modem.capacity(mode));
+    const data = new Uint8Array(await small.blob.arrayBuffer());
+    if (mine !== job) return;
+    payload = { data, mode };
+    if ($('preview').src) URL.revokeObjectURL($('preview').src);
+    $('preview').src = URL.createObjectURL(small.blob);
+    $('preview').hidden = false; $('pickText').hidden = true;
+    const secs = Modem.plan(data.length, mode).seconds;
+    $('fit').textContent = `${small.width} × ${small.height}, ${(data.length / 1000).toFixed(1)} KB, takes ${Math.ceil(secs)} seconds. This is how it will arrive.`;
+    $('fit').hidden = false; $('play').disabled = false;
+    $('sendBars').hidden = true;
+    say($('sendStatus'), 'Start Receive on the other device, then press Play. Turn this one up to about 70% and hold them close together.');
+  } catch (e) { if (mine === job) say($('sendStatus'), e.message, true); }
+}
+
+$('file').onchange = e => { loadPicture(e.target.files[0]); e.target.value = ''; };
+document.querySelectorAll('input[name=mode]').forEach(r => r.onchange = () => { stopPlaying(); prepare(); });
+addEventListener('paste', e => { if (!$('send').hidden) loadPicture([...e.clipboardData.files].find(f => f.type.startsWith('image/'))); });
+addEventListener('dragover', e => { e.preventDefault(); $('pick').classList.add('over'); });
+addEventListener('dragleave', () => $('pick').classList.remove('over'));
+addEventListener('drop', e => {
+  e.preventDefault(); $('pick').classList.remove('over');
+  if (!$('send').hidden) loadPicture(e.dataTransfer.files[0]);
+});
+
+$('play').onclick = async () => {
+  if (playing) return stopPlaying();
+  if (!payload) return;
+  setAudioSession('playback');
+  const ctx = new AudioCtx(), me = playing = { ctx };
+  $('play').textContent = 'Stop';
+  keepAwake(true);
+  try {
+    await ctx.resume();
+    if (playing !== me) return;
+    const audio = Modem.encode(payload.data, payload.mode), { N } = Modem.plan(payload.data.length, payload.mode);
+    const buffer = ctx.createBuffer(1, audio.length, Modem.RATE);
+    buffer.copyToChannel(audio, 0);
+    const node = ctx.createBufferSource();
+    node.buffer = buffer; node.connect(ctx.destination);
+    const start = ctx.currentTime + 0.1;
+    node.onended = () => { if (playing === me) { drawBars($('sendBars'), N, () => true); stopPlaying('Sent. If the other device missed some, press Play again and it will fill the gaps.'); } };
+    node.start(start);
+    me.timer = setInterval(() => {
+      const t = Math.max(0, ctx.currentTime - start), total = audio.length / Modem.RATE;
+      drawBars($('sendBars'), N, i => t * Modem.RATE > Modem.LEAD + i * Modem.PACKET);
+      say($('sendStatus'), `Playing. ${Math.max(0, Math.ceil(total - t))} seconds left. Keep both devices still.`);
+    }, 200);
+  } catch (e) { stopPlaying(); say($('sendStatus'), 'Sound could not start: ' + e.message, true); }
+};
+
+function stopPlaying(message = 'Stopped.') {
+  if (!playing) return;
+  const { ctx, timer } = playing;
+  playing = null; clearInterval(timer); ctx.close(); keepAwake(false);
+  $('play').textContent = 'Play the sound';
+  say($('sendStatus'), message);
+}
+
+// ---------- receive ----------
+let listening = null, received = null;
+
+function newReceiver() {
+  return new Modem.Receiver({
+    onPacket(p) {
+      drawBars($('recvBars'), p.N, i => p.have.includes(i));
+      if (listening) { listening.last = p; listening.heardAt = performance.now(); }
+      if (!p.done) say($('recvStatus'), `Receiving. ${p.missing} more ${p.missing === 1 ? 'piece' : 'pieces'} needed.`);
+    },
+    onFile: showPicture,
+  });
+}
+
+async function showPicture(data) {
+  const webp = data[0] === 0x52 && data[1] === 0x49, type = webp ? 'image/webp' : 'image/jpeg';
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  if (received) URL.revokeObjectURL(received.url);
+  received = { url, name: 'sound-picture.' + (webp ? 'webp' : 'jpg') };
+  $('picture').src = url;
+  $('result').hidden = false;
+  say($('recvStatus'), 'Picture received. Still listening for another.');
+}
+$('save').onclick = () => {
+  const a = document.createElement('a');
+  a.href = received.url; a.download = received.name; a.click();
+};
+
+const WORKLET = `registerProcessor('tap', class extends AudioWorkletProcessor {
+  constructor() { super(); this.b = new Float32Array(2048); this.n = 0; }
+  process(inputs) {
+    const x = inputs[0][0];
+    if (x) for (let i = 0; i < x.length; i++) {
+      this.b[this.n++] = x[i];
+      if (this.n === 2048) { this.port.postMessage(this.b.slice()); this.n = 0; }
+    }
+    return true;
+  }
+});`;
+
+$('listen').onclick = async () => {
+  if (listening) return stopListening();
+  if (!navigator.mediaDevices?.getUserMedia) {
+    return say($('recvStatus'), 'The microphone only works when this page is opened over https:// (or localhost).', true);
+  }
+  const me = listening = { heardAt: 0 };
+  $('listen').textContent = 'Stop listening';
+  say($('recvStatus'), 'Allow the microphone when asked.');
+  setAudioSession('play-and-record');
+  try {
+    me.ctx = new AudioCtx();
+    me.stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
+    });
+    if (listening !== me) { me.stream.getTracks().forEach(t => t.stop()); return; }
+    await me.ctx.resume();
+    const rate = me.ctx.sampleRate, resampler = rate === Modem.RATE ? null : new Modem.Resampler(rate, Modem.RATE);
+    const receiver = newReceiver();
+    const feed = x => {
+      if (listening !== me) return;
+      let peak = 0;
+      for (const v of x) peak = Math.max(peak, Math.abs(v));
+      $('level').style.transform = `scaleX(${Math.min(1, Math.sqrt(peak))})`;
+      receiver.push(resampler ? resampler.process(x) : x);
+      const p = me.last;
+      if (p && !p.done && performance.now() - me.heardAt > 3000) {
+        say($('recvStatus'), `${p.missing} ${p.missing === 1 ? 'piece' : 'pieces'} still missing. Keep listening and press Play again on the other device. Moving closer helps.`, true);
+      }
+    };
+    const mic = me.ctx.createMediaStreamSource(me.stream), mute = me.ctx.createGain();
+    mute.gain.value = 0; mute.connect(me.ctx.destination);
+    let tap;
+    if (me.ctx.audioWorklet) {
+      const url = URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' }));
+      await me.ctx.audioWorklet.addModule(url);
+      URL.revokeObjectURL(url);
+      if (listening !== me) return;
+      tap = new AudioWorkletNode(me.ctx, 'tap');
+      tap.port.onmessage = e => feed(e.data);
+    } else {
+      tap = me.ctx.createScriptProcessor(4096, 1, 1);
+      tap.onaudioprocess = e => feed(e.inputBuffer.getChannelData(0).slice());
+    }
+    mic.connect(tap); tap.connect(mute);
+    me.nodes = [mic, tap, mute];
+    $('levelBox').hidden = false; $('recvBars').hidden = true;
+    keepAwake(true);
+    say($('recvStatus'), 'Listening. Press Play on the other device.');
+  } catch (e) {
+    if (listening !== me) return;
+    stopListening();
+    say($('recvStatus'), e.name === 'NotAllowedError'
+      ? 'Microphone access is blocked. Allow it for this page in the browser settings, then try again.'
+      : 'The microphone could not start: ' + e.message, true);
+  }
+};
+
+function stopListening() {
+  if (!listening) return;
+  const { ctx, stream } = listening;
+  listening = null;
+  stream?.getTracks().forEach(t => t.stop());
+  ctx?.close(); keepAwake(false);
+  $('listen').textContent = 'Start listening';
+  $('levelBox').hidden = true;
+  say($('recvStatus'), 'Stopped listening.');
+}
+
+// Keep a copy on the device so the page opens without internet after the first visit.
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
+</body>
+</html>
