@@ -32,7 +32,7 @@
           border: 2px dashed var(--line); background: var(--panel); }
   .pick.over { border-color: var(--accent); }
   .pick input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-  .pick img { max-width: 100%; max-height: 50vh; border-radius: 6px; }
+  .pick canvas { max-width: 100%; max-height: 50vh; border-radius: 6px; }
   .pick small { display: block; font-weight: 400; color: var(--soft); margin-top: 8px; }
   .soft { color: var(--soft); font-size: .9375rem; }
   .warn { color: var(--warn); }
@@ -47,7 +47,7 @@
   .level { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
   .level div { height: 100%; width: 100%; background: var(--accent); transform: scaleX(0); transform-origin: left; }
   figure { margin: 0; display: grid; gap: 12px; }
-  figure img { width: 100%; border-radius: 10px; background: var(--panel); }
+  figure canvas { width: 100%; border-radius: 10px; background: var(--panel); }
 </style>
 </head>
 <body>
@@ -62,17 +62,18 @@
     <label class="pick" id="pick">
       <input type="file" id="file" accept="image/*">
       <span id="pickText">Choose a picture<small>You can also drop or paste one here</small></span>
-      <img id="preview" alt="The picture as the other device will receive it" hidden>
+      <canvas id="preview" role="img" aria-label="The picture as the other device will receive it" hidden></canvas>
     </label>
     <p id="fit" class="soft num" aria-live="polite" hidden></p>
     <fieldset>
-      <legend>Speed</legend>
-      <label class="option"><input type="radio" name="mode" value="0" checked><span>Fast: sharper picture, for a quiet room</span></label>
-      <label class="option"><input type="radio" name="mode" value="1"><span>Reliable: smaller picture, copes with more noise</span></label>
+      <legend>Sound</legend>
+      <label class="option"><input type="radio" name="mode" value="0" checked><span>Soft rush: sharpest picture, sounds like a waterfall</span></label>
+      <label class="option"><input type="radio" name="mode" value="1"><span>Soft rush, noisy room: smaller picture, copes with more noise</span></label>
+      <label class="option"><input type="radio" name="mode" value="2"><span>Nearly silent: smallest picture, too high for most adults to hear. Some devices can’t play or hear it</span></label>
     </fieldset>
     <button class="main" id="play" disabled>Play the sound</button>
     <div class="bars" id="sendBars" aria-hidden="true" hidden></div>
-    <p id="sendStatus" class="soft num" aria-live="polite">Start Receive on the other device first. Turn this one up to about 70% and hold them close together.</p>
+    <p id="sendStatus" class="soft num" aria-live="polite">Start Receive on the other device first. Turn this one up to about 60% and hold them close together.</p>
   </section>
 
   <section id="receive" role="tabpanel" aria-labelledby="tabReceive" hidden>
@@ -81,13 +82,14 @@
     <div class="bars" id="recvBars" aria-hidden="true" hidden></div>
     <p id="recvStatus" class="soft" aria-live="polite">Start listening here, then press Play on the other device.</p>
     <figure id="result" hidden>
-      <img id="picture" alt="Received picture">
+      <canvas id="picture" role="img" aria-label="Received picture"></canvas>
       <button id="save">Save picture</button>
     </figure>
   </section>
 </main>
 
 <script src="modem.js"></script>
+<script src="codec.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const say = (el, text, warn = false) => { el.textContent = text; el.classList.toggle('warn', warn); };
@@ -126,32 +128,28 @@ $('tabSend').onclick = () => showTab('send');
 $('tabReceive').onclick = () => showTab('receive');
 
 // ---------- shrink the picture to fit ----------
-const toBlob = (canvas, type, q) => new Promise(done => canvas.toBlob(done, type, q));
+function paint(canvas, picture) {
+  canvas.width = picture.width; canvas.height = picture.height;
+  canvas.getContext('2d').putImageData(new ImageData(picture.data, picture.width, picture.height), 0, 0);
+}
 
-async function shrink(source, budget) {
-  const w0 = source.naturalWidth, h0 = source.naturalHeight, longest = Math.max(w0, h0);
-  const sides = [...new Set([640, 560, 480, 400, 320, 256, 192, 128, 96, 64, 32].map(s => Math.min(s, longest)))];
-  for (const side of sides) {
+function shrink(source, budget) {
+  const w0 = source.naturalWidth, h0 = source.naturalHeight;
+  // About 0.4 bits per pixel keeps the picture clean, so the budget decides the size.
+  const scale = Math.min(1, Math.sqrt(budget * 8 / 0.4 / (w0 * h0)), 2000 / Math.max(w0, h0));
+  const width = Math.max(1, Math.round(w0 * scale)), height = Math.max(1, Math.round(h0 * scale));
+  let from = source, w = w0, h = h0;
+  for (;;) {                                   // halve step by step, which avoids jagged edges
+    const nw = Math.max(width, Math.ceil(w / 2)), nh = Math.max(height, Math.ceil(h / 2));
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(w0 * side / longest));
-    canvas.height = Math.max(1, Math.round(h0 * side / longest));
+    canvas.width = nw; canvas.height = nh;
     const g = canvas.getContext('2d');
-    g.fillStyle = '#fff'; g.fillRect(0, 0, canvas.width, canvas.height);
+    g.fillStyle = '#fff'; g.fillRect(0, 0, nw, nh);
     g.imageSmoothingQuality = 'high';
-    g.drawImage(source, 0, 0, canvas.width, canvas.height);
-    let type = 'image/webp';
-    if ((await toBlob(canvas, type, 0.5))?.type !== type) type = 'image/jpeg';   // Safari cannot write WebP
-    // Take the largest size that still fits at a decent quality.
-    let lo = side === sides[sides.length - 1] ? 0.05 : 0.45, hi = 0.92;
-    let best = await toBlob(canvas, type, lo);
-    if (!best || best.size > budget) continue;
-    for (let i = 0; i < 6; i++) {
-      const mid = (lo + hi) / 2, blob = await toBlob(canvas, type, mid);
-      if (blob.size <= budget) { best = blob; lo = mid; } else hi = mid;
-    }
-    return { blob: best, width: canvas.width, height: canvas.height };
+    g.drawImage(from, 0, 0, nw, nh);
+    from = canvas; w = nw; h = nh;
+    if (w === width && h === height) return Codec.encode(g.getImageData(0, 0, w, h), budget);
   }
-  throw new Error('This picture could not be made small enough.');
 }
 
 // ---------- send ----------
@@ -177,20 +175,19 @@ async function prepare() {
   if (!source) return;
   const mine = ++job;
   payload = null; $('play').disabled = true;
+  await new Promise(done => setTimeout(done));  // let the screen update before the heavy work
+  if (mine !== job) return;
   try {
-    const mode = modeId(), small = await shrink(source, Modem.capacity(mode));
-    const data = new Uint8Array(await small.blob.arrayBuffer());
-    if (mine !== job) return;
+    const mode = modeId(), data = shrink(source, Modem.capacity(mode)), picture = Codec.decode(data);
     payload = { data, mode };
-    if ($('preview').src) URL.revokeObjectURL($('preview').src);
-    $('preview').src = URL.createObjectURL(small.blob);
+    paint($('preview'), picture);
     $('preview').hidden = false; $('pickText').hidden = true;
     const secs = Modem.plan(data.length, mode).seconds;
-    $('fit').textContent = `${small.width} × ${small.height}, ${(data.length / 1000).toFixed(1)} KB, takes ${Math.ceil(secs)} seconds. This is how it will arrive.`;
+    $('fit').textContent = `${picture.width} × ${picture.height}, ${(data.length / 1000).toFixed(1)} KB, takes ${Math.ceil(secs)} seconds. This is how it will arrive.`;
     $('fit').hidden = false; $('play').disabled = false;
     $('sendBars').hidden = true;
-    say($('sendStatus'), 'Start Receive on the other device, then press Play. Turn this one up to about 70% and hold them close together.');
-  } catch (e) { if (mine === job) say($('sendStatus'), e.message, true); }
+    say($('sendStatus'), 'Start Receive on the other device, then press Play. Turn this one up to about 60% and hold them close together.');
+  } catch (e) { say($('sendStatus'), e.message, true); }
 }
 
 $('file').onchange = e => { loadPicture(e.target.files[0]); e.target.value = ''; };
@@ -238,32 +235,31 @@ function stopPlaying(message = 'Stopped.') {
 }
 
 // ---------- receive ----------
-let listening = null, received = null;
+let listening = null;
+const pieces = n => `${n} ${n === 1 ? 'piece' : 'pieces'}`;
 
+// Each new chunk redraws the picture a little sharper.
 function newReceiver() {
+  let shownKey = null, shownBytes = 0;
   return new Modem.Receiver({
     onPacket(p) {
       drawBars($('recvBars'), p.N, i => p.have.includes(i));
       if (listening) { listening.last = p; listening.heardAt = performance.now(); }
-      if (!p.done) say($('recvStatus'), `Receiving. ${p.missing} more ${p.missing === 1 ? 'piece' : 'pieces'} needed.`);
+      if (p.key !== shownKey) { shownKey = p.key; shownBytes = 0; $('result').hidden = true; }
+      if (p.data.length > shownBytes) {
+        const picture = Codec.decode(p.data);
+        if (picture) { paint($('picture'), picture); $('result').hidden = false; shownBytes = p.data.length; }
+      }
+      say($('recvStatus'), p.done ? 'Picture complete. Still listening for another.'
+        : shownBytes ? `Getting sharper. ${pieces(p.missing)} to go.` : `Receiving. ${pieces(p.missing)} to go.`);
     },
-    onFile: showPicture,
   });
 }
-
-async function showPicture(data) {
-  const webp = data[0] === 0x52 && data[1] === 0x49, type = webp ? 'image/webp' : 'image/jpeg';
-  const url = URL.createObjectURL(new Blob([data], { type }));
-  if (received) URL.revokeObjectURL(received.url);
-  received = { url, name: 'sound-picture.' + (webp ? 'webp' : 'jpg') };
-  $('picture').src = url;
-  $('result').hidden = false;
-  say($('recvStatus'), 'Picture received. Still listening for another.');
-}
-$('save').onclick = () => {
-  const a = document.createElement('a');
-  a.href = received.url; a.download = received.name; a.click();
-};
+$('save').onclick = () => $('picture').toBlob(blob => {
+  const a = document.createElement('a'), url = URL.createObjectURL(blob);
+  a.href = url; a.download = 'sound-picture.png'; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+});
 
 const WORKLET = `registerProcessor('tap', class extends AudioWorkletProcessor {
   constructor() { super(); this.b = new Float32Array(2048); this.n = 0; }
@@ -303,7 +299,7 @@ $('listen').onclick = async () => {
       receiver.push(resampler ? resampler.process(x) : x);
       const p = me.last;
       if (p && !p.done && performance.now() - me.heardAt > 3000) {
-        say($('recvStatus'), `${p.missing} ${p.missing === 1 ? 'piece' : 'pieces'} still missing. Keep listening and press Play again on the other device. Moving closer helps.`, true);
+        say($('recvStatus'), `${pieces(p.missing)} missing, so the picture is not at full sharpness. To finish it, keep listening and press Play again on the other device. Moving closer helps.`, true);
       }
     };
     const mic = me.ctx.createMediaStreamSource(me.stream), mute = me.ctx.createGain();

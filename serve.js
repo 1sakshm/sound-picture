@@ -1,6 +1,6 @@
 // Local server for this computer only: node serve.js, then open http://localhost:8765
 const http = require('http'), fs = require('fs'), path = require('path');
-const FILES = { '/': 'index.html', '/index.html': 'index.html', '/modem.js': 'modem.js', '/sw.js': 'sw.js' };
+const FILES = { '/': 'index.html', '/index.html': 'index.html', '/modem.js': 'modem.js', '/codec.js': 'codec.js', '/sw.js': 'sw.js' };
 http.createServer((req, res) => {
   const name = FILES[req.url.split('?')[0]];
   if (!name) { res.writeHead(404); return res.end(); }

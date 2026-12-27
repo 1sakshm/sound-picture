@@ -1,30 +1,35 @@
 // Data-over-sound modem: bytes -> audio samples -> bytes. No DOM, runs in browsers and Node.
 //
-// Packet = chirp (sync) | gap | reference symbol | 10 OFDM data symbols | gap
+// The sound is one continuous, noise-like stream of OFDM symbols, so it is heard as a steady rush.
+// Packet = known reference symbol (also used to find the packet) + 10 data symbols.
 // Data is differential PSK between consecutive symbols, so no channel estimate is needed.
 // Inside a packet: convolutional code + interleaver + CRC32.
-// Across packets: Cauchy Reed-Solomon, so any K of the N packets rebuild the file.
+// Across packets: parity packets, some sent early so that the start of the data is repaired quickly.
 (function (root) {
   'use strict';
 
   const RATE = 48000;
   const NFFT = 2048, CP = 512, SYM = NFFT + CP;
-  const K_LO = 52, CARRIERS = 312;            // about 1.2 kHz to 8.5 kHz
+  const BLEND = 96;                           // samples of cross-fade between symbols, avoids clicks
   const DATA_SYMS = 10;
-  const CHIRP = 2048, GAP = 512, TAIL = 256;
-  const PACKET = CHIRP + GAP + (DATA_SYMS + 1) * SYM + TAIL;
-  const LEAD = 14400;                         // 0.3 s warm-up so speakers wake before packet 1
+  const PACKET = (DATA_SYMS + 1) * SYM;
+  const LEAD = 6 * SYM, TRAIL = 2 * SYM;      // filler that fades in and out
   const EARLY = 160;                          // FFT window margin for paths ahead of the strongest
-  const SYNC_THRESHOLD = 0.2;
   const HEADER = 8, CRC = 4;
-  const MAX_PACKETS = 26;                     // 26 packets + warm-up = 17.1 s
+  const MAX_PACKETS = 28;                     // about 17 s in total
 
+  // `tilt` lowers the high notes by that many dB per octave, which makes the sound less harsh.
+  const BANDS = [
+    { lo: 34, carriers: 312, tilt: 3, sync: 0.22, maxDrift: 1.5 },            // 0.8 to 8.1 kHz
+    { lo: 708, carriers: 128, tilt: 0, sync: 0.28, maxDrift: 1, highpass: 16200 },  // 16.6 to 19.6 kHz
+  ];
   const MODES = [
-    { id: 0, name: 'fast', bits: 2 },
-    { id: 1, name: 'reliable', bits: 1 },
+    { id: 0, name: 'fast', bits: 2, band: BANDS[0] },
+    { id: 1, name: 'reliable', bits: 1, band: BANDS[0] },
+    { id: 2, name: 'silent', bits: 2, band: BANDS[1] },
   ];
   for (const m of MODES) {
-    m.coded = CARRIERS * DATA_SYMS * m.bits;
+    m.coded = m.band.carriers * DATA_SYMS * m.bits;
     m.info = m.coded / 2;
     m.bytes = Math.floor((m.info - 6) / 8);
     m.payload = m.bytes - HEADER - CRC;
@@ -99,32 +104,63 @@
   function addScaled(dst, src, f) {
     if (f) for (let i = 0; i < dst.length; i++) dst[i] ^= mul(src[i], f);
   }
-  // Coefficients of packet `index` in terms of the K data packets.
-  function codeRow(index, K) {
-    const row = new Uint8Array(K);
-    if (index < K) row[index] = 1;
-    else for (let i = 0; i < K; i++) row[i] = inv(index ^ i);
-    return row;
-  }
-  function parityCount(K) { return Math.max(2, Math.floor(K / 4)); }
+  const parityCount = K => Math.max(2, Math.floor(K / 4));
 
-  function rebuild(packets, K, length) {
-    const rows = [...packets].slice(0, K).map(([i, d]) => ({ c: codeRow(i, K), d: d.slice() }));
-    for (let col = 0; col < K; col++) {
-      const p = rows.findIndex((r, i) => i >= col && r.c[col]);
-      [rows[col], rows[p]] = [rows[p], rows[col]];
-      const f = inv(rows[col].c[col]);
-      for (const a of [rows[col].c, rows[col].d]) for (let i = 0; i < a.length; i++) a[i] = mul(a[i], f);
-      for (let r = 0; r < K; r++) {
-        if (r === col) continue;
-        const g = rows[r].c[col];
-        addScaled(rows[r].c, rows[col].c, g);
-        addScaled(rows[r].d, rows[col].d, g);
-      }
+  // What each packet on the wire holds, as coefficients of the K data packets.
+  // Two parity packets go out early and cover only the data sent before them.
+  const layouts = new Map();
+  function layout(K) {
+    if (layouts.has(K)) return layouts.get(K);
+    const rows = [], P = parityCount(K);
+    let p = 0;
+    const parity = upTo => {
+      const row = new Uint8Array(K);
+      for (let i = 0; i < upTo; i++) row[i] = inv((K + p) ^ i);
+      p++; rows.push(row);
+    };
+    const early = P >= 4 ? [Math.floor(K / 4), Math.floor(K / 2)] : [];
+    for (let i = 0; i < K; i++) {
+      const row = new Uint8Array(K);
+      row[i] = 1; rows.push(row);
+      if (early.includes(i + 1)) parity(i + 1);
     }
-    const size = rows[0].d.length, out = new Uint8Array(K * size);
-    rows.forEach((r, i) => out.set(r.d, i * size));
-    return out.slice(0, length);
+    while (p < P) parity(K);
+    layouts.set(K, rows);
+    return rows;
+  }
+
+  // Solves for data packets as packets arrive, in any order.
+  class Solver {
+    constructor(K, size) { this.K = K; this.size = size; this.rows = new Array(K).fill(null); this.rank = 0; }
+    add(coef, body) {
+      const c = coef.slice(), d = body.slice();
+      for (let i = 0; i < this.K; i++) if (c[i] && this.rows[i]) {
+        const f = c[i];
+        addScaled(d, this.rows[i].d, f); addScaled(c, this.rows[i].c, f);
+      }
+      const pivot = c.findIndex(v => v);
+      if (pivot < 0) return false;
+      const f = inv(c[pivot]);
+      for (const a of [c, d]) for (let i = 0; i < a.length; i++) a[i] = mul(a[i], f);
+      for (const r of this.rows) if (r && r.c[pivot]) {
+        const g = r.c[pivot];
+        addScaled(r.c, c, g); addScaled(r.d, d, g);
+      }
+      this.rows[pivot] = { c, d };
+      this.rank++;
+      return true;
+    }
+    // Number of data packets known from the very start without a gap.
+    prefix() {
+      let n = 0;
+      while (n < this.K && this.rows[n] && this.rows[n].c.every((v, i) => !v || i === n)) n++;
+      return n;
+    }
+    bytes(length) {
+      const n = this.prefix(), out = new Uint8Array(n * this.size);
+      for (let i = 0; i < n; i++) out.set(this.rows[i].d, i * this.size);
+      return out.slice(0, length);
+    }
   }
 
   // ---------- convolutional code, K=7, rate 1/2 ----------
@@ -166,7 +202,7 @@
     return bits;
   }
 
-  // ---------- fixed sequences shared by both ends ----------
+  // ---------- sequences shared by both ends ----------
   for (const m of MODES) {
     const r = rng(1000 + m.id);
     m.perm = Uint16Array.from({ length: m.coded }, (_, i) => i);
@@ -177,51 +213,80 @@
     m.scramble = Uint8Array.from({ length: m.info }, () => (r() < 0.5 ? 0 : 1));
     m.scramble.fill(0, m.info - 6);           // keep the tail zero so the decoder ends in state 0
   }
-  const refPhase = (() => { const r = rng(7); return Float64Array.from({ length: CARRIERS }, () => 2 * Math.PI * r()); })();
-  const chirp = (() => {
-    const c = new Float32Array(CHIRP), f0 = 1200 / RATE, f1 = 8500 / RATE, edge = 128;
-    for (let i = 0; i < CHIRP; i++) {
-      const w = Math.min(1, i / edge, (CHIRP - 1 - i) / edge);
-      c[i] = Math.sin(2 * Math.PI * (f0 * i + (f1 - f0) * i * i / (2 * CHIRP))) * Math.sin(w * Math.PI / 2) ** 2;
-    }
-    return c;
-  })();
+  const randomPhases = (n, r) => Float64Array.from({ length: n }, () => 2 * Math.PI * r());
 
-  // ---------- transmitter ----------
-  function writeSymbol(out, at, phase) {
+  // One symbol as NFFT samples with rms 0.25.
+  function waveform(band, phase) {
     const re = new Float64Array(NFFT), im = new Float64Array(NFFT);
-    for (let k = 0; k < CARRIERS; k++) {
-      const b = K_LO + k;
-      re[b] = Math.cos(phase[k]); im[b] = Math.sin(phase[k]);
+    for (let k = 0; k < band.carriers; k++) {
+      const b = band.lo + k;
+      re[b] = band.gain[k] * Math.cos(phase[k]); im[b] = band.gain[k] * Math.sin(phase[k]);
       re[NFFT - b] = re[b]; im[NFFT - b] = -im[b];
     }
     fft(re, im, true);
-    const gain = 0.3 * NFFT / Math.sqrt(2 * CARRIERS);   // rms 0.3, peaks clipped below
-    for (let i = 0; i < SYM; i++) {
-      out[at + i] = Math.max(-0.9, Math.min(0.9, re[(i + NFFT - CP) % NFFT] * gain));
+    return re;
+  }
+
+  const SEARCH = 8192, HOP = SEARCH - SYM;
+  BANDS.forEach((band, n) => {
+    band.gain = Float64Array.from({ length: band.carriers }, (_, k) => 10 ** (-band.tilt * Math.log2((band.lo + k) / band.lo) / 20));
+    const power = band.gain.reduce((a, g) => a + g * g, 0);
+    band.gain = band.gain.map(g => 0.25 * NFFT * g / Math.sqrt(2 * power));
+    band.ref = randomPhases(band.carriers, rng(7 + n));
+    const x = waveform(band, band.ref), re = new Float64Array(SEARCH), im = new Float64Array(SEARCH);
+    for (let i = 0; i < SYM; i++) re[i] = x[(i + NFFT - CP) % NFFT];
+    band.refEnergy = re.reduce((a, v) => a + v * v, 0);
+    fft(re, im, false);
+    band.spec = { re, im };
+    band.binLo = Math.floor((band.lo - 3) * SEARCH / NFFT);
+    band.binHi = Math.ceil((band.lo + band.carriers + 3) * SEARCH / NFFT);
+  });
+
+  // ---------- transmitter ----------
+  function writeSymbol(out, at, band, phase) {
+    const x = waveform(band, phase);
+    for (let i = 0; i < SYM + BLEND; i++) {
+      const w = Math.min(1, (i + 0.5) / BLEND, (SYM + BLEND - i - 0.5) / BLEND);
+      if (at + i < out.length) out[at + i] += x[(i + NFFT - CP) % NFFT] * Math.sin(w * Math.PI / 2) ** 2;
     }
   }
 
   function writePacket(out, at, bytes, mode) {
-    for (let i = 0; i < CHIRP; i++) out[at + i] = chirp[i] * 0.85;
-    const bits = new Uint8Array(mode.info);
+    const { band } = mode, bits = new Uint8Array(mode.info);
     for (let i = 0; i < mode.bytes * 8; i++) bits[i] = (bytes[i >> 3] >> (7 - (i & 7))) & 1;
     for (let i = 0; i < mode.info; i++) bits[i] ^= mode.scramble[i];
     const coded = convEncode(bits), sent = new Uint8Array(mode.coded);
     for (let i = 0; i < mode.coded; i++) sent[mode.perm[i]] = coded[i];
-    const phase = refPhase.slice();
-    let pos = at + CHIRP + GAP, n = 0;
-    writeSymbol(out, pos, phase);
-    for (let s = 0; s < DATA_SYMS; s++) {
-      for (let k = 0; k < CARRIERS; k++) {
+    const phase = band.ref.slice();
+    let n = 0;
+    writeSymbol(out, at, band, phase);
+    for (let s = 1; s <= DATA_SYMS; s++) {
+      for (let k = 0; k < band.carriers; k++) {
         if (mode.bits === 2) {
           const x = sent[n++] ? -1 : 1, y = sent[n++] ? -1 : 1;
           phase[k] += Math.atan2(y, x);
         } else phase[k] += sent[n++] ? Math.PI : 0;
       }
-      pos += SYM;
-      writeSymbol(out, pos, phase);
+      writeSymbol(out, at + s * SYM, band, phase);
     }
+  }
+
+  // Removes the faint audible part that symbol changes and clipping add to near-silent sound.
+  function highpass(x, cutoff) {
+    const H = 127, taps = new Float64Array(H + 1), fc = cutoff / RATE;
+    for (let i = 0; i <= H; i++) {
+      const w = 0.42 + 0.5 * Math.cos(Math.PI * i / H) + 0.08 * Math.cos(2 * Math.PI * i / H);
+      taps[i] = (i ? -Math.sin(2 * Math.PI * fc * i) / (Math.PI * i) : 1 - 2 * fc) * w;
+    }
+    const pad = new Float32Array(x.length + 2 * H), out = new Float32Array(x.length);
+    pad.set(x, H);
+    for (let n = 0; n < x.length; n++) {
+      const c = n + H;
+      let v = taps[0] * pad[c];
+      for (let i = 1; i <= H; i++) v += taps[i] * (pad[c - i] + pad[c + i]);
+      out[n] = v;
+    }
+    return out;
   }
 
   function maxDataPackets() {
@@ -233,47 +298,46 @@
 
   function plan(length, modeId) {
     const K = Math.max(1, Math.ceil(length / MODES[modeId].payload)), N = K + parityCount(K);
-    return { K, N, seconds: (LEAD + N * PACKET) / RATE };
+    return { K, N, seconds: (LEAD + N * PACKET + TRAIL) / RATE };
   }
 
   function encode(data, modeId) {
     if (!data.length || data.length > capacity(modeId)) throw new Error('Data size does not fit this mode');
-    const mode = MODES[modeId], { K, N } = plan(data.length, modeId), id = crc32(data);
-    const out = new Float32Array(LEAD + N * PACKET);
-    for (let i = 0; i < LEAD; i++) out[i] = 0.05 * Math.sin(2 * Math.PI * 1500 * i / RATE) * Math.min(1, i / 2000, (LEAD - i) / 2000);
-    const chunks = [];
-    for (let i = 0; i < K; i++) {
-      const c = new Uint8Array(mode.payload);
-      c.set(data.subarray(i * mode.payload, (i + 1) * mode.payload));
-      chunks.push(c);
-    }
-    for (let i = 0; i < N; i++) {
+    const mode = MODES[modeId], { K, N } = plan(data.length, modeId), id = crc32(data), filler = rng(99);
+    const out = new Float32Array(LEAD + N * PACKET + TRAIL);
+    const fill = (from, to) => { for (let at = from; at < to; at += SYM) writeSymbol(out, at, mode.band, randomPhases(mode.band.carriers, filler)); };
+    fill(0, LEAD);
+    layout(K).forEach((row, i) => {
       const body = new Uint8Array(mode.payload);
-      codeRow(i, K).forEach((f, j) => addScaled(body, chunks[j], f));
+      row.forEach((f, j) => addScaled(body, data.subarray(j * mode.payload, (j + 1) * mode.payload), f));
       const p = new Uint8Array(mode.bytes), v = new DataView(p.buffer);
-      v.setUint16(0, id & 0xFFFF); p[2] = i; p[3] = K; p[4] = N; p[5] = mode.id;
+      v.setUint16(0, id & 0xFFFF); p[2] = i; p[3] = K; p[4] = N; p[5] = 16 | mode.id;   // 16 = format version
       v.setUint16(6, data.length);
       p.set(body, HEADER);
       v.setUint32(mode.bytes - CRC, crc32(p, mode.bytes - CRC));
       writePacket(out, LEAD + i * PACKET, p, mode);
-    }
-    return out;
+    });
+    fill(LEAD + N * PACKET, out.length);
+    for (let i = 0; i < LEAD; i++) out[i] *= Math.sin(i / LEAD * Math.PI / 2) ** 2;
+    for (let i = 0; i < TRAIL; i++) out[out.length - 1 - i] *= Math.sin(i / TRAIL * Math.PI / 2) ** 2;
+    for (let i = 0; i < out.length; i++) out[i] = Math.max(-0.85, Math.min(0.85, out[i]));
+    return mode.band.highpass ? highpass(out, mode.band.highpass) : out;
   }
 
   // ---------- receiver ----------
-  function demodulate(buf, at) {
-    const spectra = [];
+  function demodulate(buf, at, band) {
+    const C = band.carriers, spectra = [];
     for (let s = 0; s <= DATA_SYMS; s++) {
-      const start = at + CHIRP + GAP + s * SYM + CP - EARLY;
+      const start = at + s * SYM + CP - EARLY;
       const re = Float64Array.from(buf.subarray(start, start + NFFT)), im = new Float64Array(NFFT);
       fft(re, im, false);
       spectra.push({ re, im });
     }
-    const zr = new Float64Array(CARRIERS * DATA_SYMS), zi = new Float64Array(CARRIERS * DATA_SYMS);
+    const zr = new Float64Array(C * DATA_SYMS), zi = new Float64Array(C * DATA_SYMS);
     for (let s = 0; s < DATA_SYMS; s++) {
       const p = spectra[s], q = spectra[s + 1];
-      for (let k = 0; k < CARRIERS; k++) {
-        const b = K_LO + k, n = s * CARRIERS + k;
+      for (let k = 0; k < C; k++) {
+        const b = band.lo + k, n = s * C + k;
         zr[n] = q.re[b] * p.re[b] + q.im[b] * p.im[b];
         zi[n] = q.im[b] * p.re[b] - q.re[b] * p.im[b];
       }
@@ -283,17 +347,17 @@
 
   // Clock mismatch or a moving hand turns each carrier in proportion to its frequency.
   // Raising to a power strips the data and leaves that rotation, which is then searched for.
-  function findDrift(z, power) {
-    const sumR = new Float64Array(CARRIERS), sumI = new Float64Array(CARRIERS);
+  function findDrift(z, power, band) {
+    const C = band.carriers, sumR = new Float64Array(C), sumI = new Float64Array(C);
     for (let n = 0; n < z.zr.length; n++) {
       const a = Math.atan2(z.zi[n], z.zr[n]) * power + (power === 4 ? Math.PI : 0);
-      sumR[n % CARRIERS] += Math.cos(a); sumI[n % CARRIERS] += Math.sin(a);
+      sumR[n % C] += Math.cos(a); sumI[n % C] += Math.sin(a);
     }
     let best = 0, bestScore = -Infinity;
-    for (let d = -1.5; d <= 1.5; d += 0.02) {
+    for (let d = -band.maxDrift; d <= band.maxDrift; d += 0.01) {
       let score = 0;
-      for (let k = 0; k < CARRIERS; k++) {
-        const a = power * 2 * Math.PI * (K_LO + k) * d / NFFT;
+      for (let k = 0; k < C; k++) {
+        const a = power * 2 * Math.PI * (band.lo + k) * d / NFFT;
         score += sumR[k] * Math.cos(a) + sumI[k] * Math.sin(a);
       }
       if (score > bestScore) { bestScore = score; best = d; }
@@ -302,13 +366,13 @@
   }
 
   function decodePacket(z, mode) {
-    const drift = findDrift(z, mode.bits === 2 ? 4 : 2);
+    const { band } = mode, C = band.carriers, drift = findDrift(z, mode.bits === 2 ? 4 : 2, band);
     const soft = new Float64Array(mode.coded), sent = new Float64Array(mode.coded);
-    for (let k = 0; k < CARRIERS; k++) {
-      const a = 2 * Math.PI * (K_LO + k) * drift / NFFT, c = Math.cos(a), s = Math.sin(a);
+    for (let k = 0; k < C; k++) {
+      const a = 2 * Math.PI * (band.lo + k) * drift / NFFT, c = Math.cos(a), s = Math.sin(a);
       const values = [];
       for (let t = 0; t < DATA_SYMS; t++) {
-        const n = t * CARRIERS + k;
+        const n = t * C + k;
         const x = z.zr[n] * c + z.zi[n] * s, y = z.zi[n] * c - z.zr[n] * s;
         values.push(x); if (mode.bits === 2) values.push(y);
       }
@@ -318,7 +382,7 @@
       mean /= values.length; sq /= values.length;
       const w = mean / (sq - mean * mean + 0.02 * sq + 1e-30);
       for (let i = 0; i < values.length; i++) {
-        const n = mode.bits === 2 ? ((i >> 1) * CARRIERS + k) * 2 + (i & 1) : i * CARRIERS + k;
+        const n = mode.bits === 2 ? ((i >> 1) * C + k) * 2 + (i & 1) : i * C + k;
         sent[n] = Math.max(-20, Math.min(20, values[i] * w));
       }
     }
@@ -327,51 +391,44 @@
     for (let i = 0; i < mode.bytes * 8; i++) p[i >> 3] |= (bits[i] ^ mode.scramble[i]) << (7 - (i & 7));
     const v = new DataView(p.buffer);
     if (v.getUint32(mode.bytes - CRC) !== crc32(p, mode.bytes - CRC)) return null;
-    const h = { id: v.getUint16(0), index: p[2], K: p[3], N: p[4], mode: p[5], length: v.getUint16(6) };
-    if (h.mode !== mode.id || !h.K || h.index >= h.N || h.N > MAX_PACKETS || !h.length || h.length > h.K * mode.payload) return null;
+    const h = { id: v.getUint16(0), index: p[2], K: p[3], N: p[4], mode: mode.id, length: v.getUint16(6) };
+    if (p[5] !== (16 | mode.id) || !h.K || h.N !== h.K + parityCount(h.K) || h.N > MAX_PACKETS || h.index >= h.N) return null;
+    if (!h.length || h.length > h.K * mode.payload) return null;
     h.body = p.slice(HEADER, HEADER + mode.payload);
     return h;
   }
 
-  const SEARCH = 8192, HOP = SEARCH - CHIRP;
-  const chirpSpec = (() => {
-    const re = new Float64Array(SEARCH), im = new Float64Array(SEARCH);
-    re.set(chirp); fft(re, im, false);
-    return { re, im };
-  })();
-  const chirpEnergy = chirp.reduce((a, v) => a + v * v, 0);
-  const BIN_LO = Math.floor(1100 * SEARCH / RATE), BIN_HI = Math.ceil(8600 * SEARCH / RATE);
-
-  // Position of the best chirp match at or after `at`, or -1.
-  function findChirp(buf, at) {
+  // Position of the best reference-symbol match at or after `at`, or -1.
+  function findPacket(buf, at, band) {
     const re = Float64Array.from(buf.subarray(at, at + SEARCH)), im = new Float64Array(SEARCH);
     fft(re, im, false);
     // One inverse FFT yields both the band-limited signal (real) and the correlation (imaginary).
     const yr = new Float64Array(SEARCH), yi = new Float64Array(SEARCH);
-    for (let b = BIN_LO; b <= BIN_HI; b++) {
-      const xr = re[b], xi = im[b], cr = chirpSpec.re[b], ci = chirpSpec.im[b];
+    for (let b = band.binLo; b <= band.binHi; b++) {
+      const xr = re[b], xi = im[b], cr = band.spec.re[b], ci = band.spec.im[b];
       const mr = xr * cr + xi * ci, mi = xi * cr - xr * ci;
       yr[b] = xr - mi; yi[b] = xi + mr;
       const m = SEARCH - b;
       yr[m] = xr + mi; yi[m] = -xi + mr;
     }
     fft(yr, yi, true);
-    let energy = 0, best = -1, bestScore = SYNC_THRESHOLD;
-    for (let i = 0; i < CHIRP; i++) energy += yr[i] * yr[i];
+    let energy = 0, best = -1, bestScore = band.sync;
+    for (let i = 0; i < SYM; i++) energy += yr[i] * yr[i];
     for (let i = 0; i < HOP; i++) {
-      const score = Math.abs(yi[i]) / Math.sqrt(Math.max(energy, 1e-9) * chirpEnergy);
+      const score = Math.abs(yi[i]) / Math.sqrt(Math.max(energy, 1e-9) * band.refEnergy);
       if (score > bestScore) { bestScore = score; best = i; }
       else if (best >= 0 && i - best > 1024) break;
-      energy += yr[i + CHIRP] ** 2 - yr[i] ** 2;
+      energy += yr[i + SYM] ** 2 - yr[i] ** 2;
     }
     return best < 0 ? -1 : at + best;
   }
 
   class Receiver {
-    // onPacket({ index, K, N, have, missing, done }), onFile(Uint8Array)
-    constructor({ onPacket = () => {}, onFile = () => {} } = {}) {
-      this.onPacket = onPacket; this.onFile = onFile;
-      this.buf = new Float32Array(RATE * 4); this.len = 0; this.scan = 0;
+    // onPacket({ key, have, K, N, missing, done, data }): `data` is the unbroken start of the file so far.
+    constructor({ onPacket = () => {} } = {}) {
+      this.onPacket = onPacket;
+      this.buf = new Float32Array(RATE * 4); this.len = 0;
+      this.scan = BANDS.map(() => 0);
       this.files = new Map();
     }
     push(samples) {
@@ -379,41 +436,41 @@
     }
     _push(samples) {
       if (this.len + samples.length > this.buf.length) {
-        const drop = Math.max(0, this.scan - 1024);
+        const drop = Math.max(0, Math.min(...this.scan) - 1024);
         this.buf.copyWithin(0, drop, this.len);
-        this.len -= drop; this.scan -= drop;
+        this.len -= drop; this.scan = this.scan.map(s => s - drop);
       }
       this.buf.set(samples, this.len);
       this.len += samples.length;
-      while (this.len - this.scan >= SEARCH) {
-        const at = findChirp(this.buf, this.scan);
-        if (at < 0) { this.scan += HOP; continue; }
+      BANDS.forEach((band, b) => this._search(band, b));
+    }
+    _search(band, b) {
+      while (this.len - this.scan[b] >= SEARCH) {
+        const at = findPacket(this.buf, this.scan[b], band);
+        if (at < 0) { this.scan[b] += HOP; continue; }
         if (at + PACKET > this.len) {
-          if (at > this.scan + 1024) this.scan = at - 1024;
+          if (at > this.scan[b] + 1024) this.scan[b] = at - 1024;
           break;                               // wait for the rest of the packet
         }
-        const z = demodulate(this.buf, at);
+        const z = demodulate(this.buf, at, band);
         let packet = null;
-        for (const m of MODES) if ((packet = decodePacket(z, m))) break;
-        this.scan = packet ? at + PACKET - 1024 : at + 1025;
+        for (const m of MODES) if (m.band === band && (packet = decodePacket(z, m))) break;
+        this.scan[b] = packet ? at + PACKET - 1024 : at + 1025;
         if (packet) this._accept(packet);
       }
     }
     _accept(p) {
-      const key = [p.id, p.K, p.N, p.mode, p.length].join();
+      const key = [p.id, p.K, p.mode, p.length].join();
       let f = this.files.get(key);
-      if (!f) this.files.set(key, f = { packets: new Map(), done: false });
-      f.packets.set(p.index, p.body);
-      const have = [...f.packets.keys()];
-      const finishing = !f.done && have.length >= p.K;
-      let data = null;
-      if (finishing) {
-        data = rebuild(f.packets, p.K, p.length);
+      if (!f) this.files.set(key, f = { have: new Set(), solver: new Solver(p.K, p.body.length), done: false });
+      f.have.add(p.index);
+      f.solver.add(layout(p.K)[p.index], p.body);
+      const data = f.solver.bytes(p.length);
+      if (!f.done && f.solver.rank === p.K) {
         if ((crc32(data) & 0xFFFF) === p.id) f.done = true;
-        else { this.files.delete(key); data = null; }
+        else { this.files.delete(key); return; }
       }
-      this.onPacket({ key, index: p.index, K: p.K, N: p.N, have, missing: Math.max(0, p.K - have.length), done: f.done });
-      if (data) this.onFile(data);
+      this.onPacket({ key, have: [...f.have], K: p.K, N: p.N, missing: p.K - f.solver.rank, done: f.done, data });
     }
   }
 

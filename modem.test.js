@@ -1,4 +1,4 @@
-// Run with: node modem.test.js [fast|reliable|other]   (no name runs everything)
+// Run with: node modem.test.js [fast|reliable|silent|other]   (no name runs everything)
 // Sends full-size random files through simulated rooms and checks the bytes come back identical.
 const assert = require('assert');
 const M = require('./modem.js');
@@ -28,11 +28,16 @@ function room(x, { snr = 60, echo = 0, decayMs = 0, ppm = 0, clip = 0, cut = [] 
   return out.map(v => 0.1 * (v + sd * gauss()));
 }
 
-function receive(audio, plays = 1) {
-  let file = null; const seen = new Set(); let N = 0;
-  const rx = new M.Receiver({ onPacket: p => { seen.add(p.index); N = p.N; }, onFile: f => { file = f; } });
-  for (let n = 0; n < plays; n++) for (let i = 0; i < audio.length; i += 4096) rx.push(audio.subarray(i, i + 4096));
-  return { file, got: seen.size, N };
+function receive(audio) {
+  let file = null, first = 0, N = 0, got = 0, best = 0;
+  const rx = new M.Receiver({ onPacket: p => {
+    assert(p.data.length >= best, 'the picture must never go backwards'); best = p.data.length;
+    if (p.data.length && !first) first = p.have.length;
+    N = p.N; got = p.have.length; if (p.done) file = p.data;
+  } });
+  for (let i = 0; i < audio.length; i += 4096) rx.push(audio.subarray(i, i + 4096));
+  rx.push(new Float32Array(9000));
+  return { file, got, N, first, best };
 }
 
 const cases = [
@@ -41,7 +46,9 @@ const cases = [
   ['noise, 10 dB SNR', { snr: 10 }],
   ['room echo + noise', { snr: 20, echo: 1, decayMs: 15 }],
   ['clock off by 150 ppm', { snr: 20, ppm: 150 }],
-  ['hand moving (400 ppm)', { snr: 20, ppm: -400 }],
+  ['first chunk lost', { snr: 20, cut: [[0, 0.7]] }],
+  ['hand moving (400 ppm)', { snr: 20, ppm: -400 }, 'fast,reliable'],
+  ['hand moving (100 ppm)', { snr: 20, ppm: -100 }, 'silent'],
   ['overdriven speaker', { snr: 20, clip: 0.35 }],
   ['2 s of sound lost', { snr: 20, cut: [[5, 7]] }],
   ['echo + drift + noise', { snr: 15, echo: 1, decayMs: 12, ppm: 80 }],
@@ -50,14 +57,14 @@ const cases = [
 
 let failed = 0;
 const part = process.argv[2];
-assert(!part || ['fast', 'reliable', 'other'].includes(part), 'unknown part: ' + part);
+assert(!part || ['fast', 'reliable', 'silent', 'other'].includes(part), 'unknown part: ' + part);
 for (const mode of M.MODES) {
   if (part && part !== mode.name) continue;
   const size = M.capacity(mode.id), secs = M.plan(size, mode.id).seconds;
   console.log(`\n${mode.name}: ${size} bytes in ${secs.toFixed(1)} s`);
   assert(secs < 20);
   for (const [name, opt, only] of cases) {
-    if (only && only !== mode.name) continue;
+    if (only && !only.split(',').includes(mode.name)) continue;
     const data = Uint8Array.from({ length: size }, () => rand() * 256);
     const t = Date.now(), r = receive(room(M.encode(data, mode.id), opt));
     const ok = !!r.file && Buffer.compare(Buffer.from(r.file), Buffer.from(data)) === 0;
@@ -78,6 +85,8 @@ if (!part || part === 'other') {
   check('late start, finished by a replay', !receive(audio.subarray(audio.length / 2)).file &&
     !!receive(Float32Array.from([...audio.subarray(audio.length / 2), ...audio])).file);
   check('1-byte file', receive(M.encode(Uint8Array.of(42), 0)).file?.[0] === 42);
+  const cutEnd = receive(audio.subarray(0, audio.length * 0.6));
+  check('sound stopped at 60%: first ' + cutEnd.best + ' of 5000 bytes usable', !cutEnd.file && cutEnd.best > 2200 && cutEnd.first === 1);
   const noise = Float32Array.from({ length: 48000 * 30 }, () => 0.1 * gauss());
   check('30 s of pure noise gives nothing', receive(noise).got === 0);
 }
